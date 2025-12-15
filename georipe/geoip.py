@@ -6,7 +6,7 @@ import sys,os
 import itertools
 from shutil import copyfile
 
-__version__ = '2.0.1'
+__version__ = '2.0.3'
 GEOIP_DB = os.path.join( os.path.dirname(__file__), 'geoip.db' )
 
 try:
@@ -71,12 +71,24 @@ def cidr_to_min_max(cidr):
 
 def update(tmpfile, url=None):
 	import urllib.request
+	import json
 	from zipfile import ZipFile
 	from io import StringIO
 
-	DB_ASN = "http://web.archive.org/web/20191227183143/https://geolite.maxmind.com/download/geoip/database/GeoLite2-ASN-CSV.zip"
-	DB_COUNTRY = "http://web.archive.org/web/20191227183011/https://geolite.maxmind.com/download/geoip/database/GeoLite2-Country-CSV.zip"
-	DB_CITY = "http://web.archive.org/web/20191227182816if_/https://geolite.maxmind.com/download/geoip/database/GeoLite2-City-CSV.zip"
+	owner = "rabuchaim"
+	repo = "geolite2mirror"
+	
+	API_URL = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+
+	with urllib.request.urlopen(API_URL) as response:
+		html = response.read() 
+	json_rep = json.loads(html.decode('utf-8'))
+
+	tag_name = json_rep["tag_name"]
+
+	DB_ASN = f"https://github.com/{owner}/{repo}/releases/download/{tag_name}/GeoLite2-ASN-CSV.zip"
+	DB_CITY = f"https://github.com/{owner}/{repo}/releases/download/{tag_name}/GeoLite2-City-CSV.zip"
+    #DB_COUNTRY = f"https://github.com/{owner}/{repo}/releases/download/{tag_name}/GeoLite2-Country-CSV.zip" not usage
 
 	def download(uri,target):
 		print(uri)
@@ -132,8 +144,10 @@ def update(tmpfile, url=None):
 			}
 		} )
 
-	n = 0
-	for block in csv.DictReader(StringIO(db_blocks)):
+	count_city = 0
+	city_batch = []
+    
+	for block in csv.DictReader( StringIO(db_blocks) ):
 		location = locations.get( block['geoname_id'] )
 		if location:
 			continent = location['continent']
@@ -143,19 +157,40 @@ def update(tmpfile, url=None):
 			continent = country = city = ''
 		#net = netaddr.IPNetwork( block['network'] )  slow!!!
 		net = cidr_to_min_max( block['network'] )
-		sql.execute(
-			"INSERT INTO geoip(ip_begin,ip_end,network,continent,country,city,lat,long) VALUES(?,?,?,?,?,?,?,?)",
-			( str(min(net)), str(max(net)), block['network'], continent, country, city, block['latitude'], block['longitude'] )
-		)
-		if n % 25000 == 0:
-			sys.stdout.write("\r%d networks" % n)
+        
+		city_batch.append((
+			str(min(net)),
+            str(max(net)),
+            block['network'],
+            continent,
+            	country,
+            	city,
+            	block['latitude'],
+            	block['longitude']
+		))
+        
+		if len( city_batch ) >= 5000:
+			sql.executemany(
+				"INSERT INTO geoip(ip_begin,ip_end,network,continent,country,city,lat,long) VALUES(?,?,?,?,?,?,?,?)",
+				city_batch)
+			city_batch.clear()
+
+		if count_city % 25000 == 0:
+			sys.stdout.write("\r%d networks" % count_city)
 			sys.stdout.flush()
-		n += 1
+		count_city += 1
+  
+	if city_batch:
+		sql.executemany(
+			"INSERT INTO geoip(ip_begin,ip_end,network,continent,country,city,lat,long) VALUES(?,?,?,?,?,?,?,?)",
+			city_batch)
+        
+   
 	sql.execute("CREATE INDEX ip_begin_index ON geoip(ip_begin)")
 	sql.execute("CREATE INDEX ip_end_index on geoip(ip_end)")
 	sql.execute("CREATE INDEX network_index ON geoip(network)")
 	db.commit()
-	sys.stdout.write("\r%d networks\n" % n)
+	sys.stdout.write("\r%d networks\n" % count_city)
 	sys.stdout.flush()
 
 	try:
@@ -166,26 +201,36 @@ def update(tmpfile, url=None):
 		db_asn = ''
 		for compressed_filepath in z.namelist():
 			if compressed_filepath.find('GeoLite2-ASN-Blocks-IPv4.csv') != -1:
-				db_asn = z.read(compressed_filepath)
+				db_asn = z.read(compressed_filepath).decode('utf-8')
 		if not db_asn:
 			print( "'GeoLite2-ASN-Blocks-IPv4.csv' not found in %s" % DB_ASN )
 			return False
 		print( 'importing...' )
-		n = 1
-		for asn in csv.DictReader( BytesIO(db_asn) ):
+
+		count_asn = 1
+		asn_batch = []
+  
+		for asn in csv.DictReader( StringIO(db_asn) ):
 			net = asn['network']
 			num = asn['autonomous_system_number']
 			org = asn['autonomous_system_organization']
-			sql.execute( "UPDATE geoip SET asn=?, org=? WHERE network = ?", (num,org,net) )
-			if n % 25000 == 0:
-				sys.stdout.write("\r%d ASNs" % n)
+   
+			asn_batch.append((num,org,net))
+			if len( asn_batch ) >= 5000:
+				sql.executemany("UPDATE geoip SET asn=?, org=? WHERE network = ?",asn_batch)
+			asn_batch.clear()
+            
+			if count_asn % 25000 == 0:
+				sys.stdout.write("\r%d ASNs" % count_asn)
 				sys.stdout.flush()
-			n += 1
+			count_asn += 1
+		if asn_batch:
+			sql.executemany("UPDATE geoip SET asn=?, org=? WHERE network = ?",asn_batch)
+   
 	except Exception as e:
 		print(str(e))
-
 	db.commit()
-	sys.stdout.write("\r%d ASNs\n" % n)
+	sys.stdout.write("\r%d ASNs\n" % count_asn)
 	sys.stdout.flush()
 	
 
@@ -221,7 +266,7 @@ def do_search(items, params):
 			args.extend( [lat, lat, lon, lon, radius*radius] )
 			circles.append( [lat, lon, radius, float(radius_km)] )
 		elif attr == 'ipaddr':
-			ip, ip = cidr_to_min_max(val)
+			ip, ip = cidr_to_min_max( val )
 			statement.append( "(network = (SELECT network FROM geoip WHERE ? BETWEEN ip_begin AND ip_end ORDER BY ip_begin DESC LIMIT 1) )" )
 			args.append( ip )
 		elif attr == 'network':
